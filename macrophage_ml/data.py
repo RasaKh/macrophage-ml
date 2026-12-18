@@ -6,31 +6,22 @@ from datetime import datetime, timezone
 import gzip
 import hashlib
 import json
-from pathlib import Path
 import re
 from urllib.request import Request, urlopen
 
 import numpy as np
 import pandas as pd
 
+from .verify import CONDITIONS, ROOT, digest
 
-ROOT = Path(__file__).resolve().parents[1]
+
 RAW = ROOT / "data" / "raw"
 PROCESSED = ROOT / "data" / "processed"
 SOURCES = {
     "GSE46903_series_matrix.txt.gz": "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE46nnn/GSE46903/matrix/GSE46903_series_matrix.txt.gz",
     "GPL6947.annot.gz": "https://ftp.ncbi.nlm.nih.gov/geo/platforms/GPL6nnn/GPL6947/annot/GPL6947.annot.gz",
 }
-CONDITIONS = ("con", "IFNg", "IL4", "TNFa+PGE2+P3C")
 PANEL = ("ABCA1", "ABCG1", "NR1H3", "TNF", "IL1B")
-
-
-def digest(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def download():

@@ -31,8 +31,8 @@ import json
 import numpy as np
 import pandas as pd
 
-from .data import CONDITIONS
-from .torch_experiment import RUN_ID, fit_predict
+from .torch_experiment import RUN_ID
+from .verify import CONDITIONS, digest
 
 MODEL_ID = "torch_mlp_k10_uncertainty"
 THESIS_MODEL_ID = "thesis_lr"
@@ -90,7 +90,7 @@ def fit_temperature(logits, labels, bounds=(0.05, 10.0), iterations=60):
         probabilities = softmax_temperature(logits, temperature)
         return float(-np.log(
             np.clip(probabilities[np.arange(len(labels)), labels], 1e-12, 1.0)
-        ).mean())
+        ).mean()) + 0.0
 
     scores = [(nll(t), t) for t in candidates]
     best_nll, best_t = min(scores)
@@ -116,20 +116,21 @@ def mc_dropout_predict(network, held_x, passes=30, seed=0):
     """
     import torch
 
-    generator = torch.Generator().manual_seed(seed)
+    dropout_layers = [module for module in network.modules() if isinstance(module, torch.nn.Dropout)]
+    x_tensor = torch.tensor(held_x, dtype=torch.float32)
     probabilities = []
 
-    for module in network.modules():
-        if isinstance(module, torch.nn.Dropout):
+    try:
+        for module in dropout_layers:
             module.train()
 
-    with torch.no_grad():
-        for _ in range(passes):
-            logits = network(torch.tensor(held_x, dtype=torch.float32))
-            probabilities.append(torch.softmax(logits.double(), dim=1).numpy())
-
-    for module in network.modules():
-        if isinstance(module, torch.nn.Dropout):
+        with torch.random.fork_rng(devices=[]), torch.no_grad():
+            torch.manual_seed(seed)
+            for _ in range(passes):
+                logits = network(x_tensor)
+                probabilities.append(torch.softmax(logits.double(), dim=1).numpy())
+    finally:
+        for module in dropout_layers:
             module.eval()
 
     stacked = np.stack(probabilities)
@@ -162,10 +163,10 @@ def summarise(probabilities, labels, name):
 def calibration_of_saved_procedures(root, models=(THESIS_MODEL_ID,)):
     """Measure calibration on procedures that do make errors.
 
-    The network classifies all 28 held-out profiles correctly, so its
-    temperature is unidentifiable and its ECE is zero by construction. Both
-    numbers are true and neither is informative: a model that never errs
-    cannot demonstrate that it knows when it is wrong.
+    The network classifies all 28 held-out profiles correctly, so with zero
+    errors NLL decreases monotonically toward T -> 0, making temperature
+    unidentifiable, and unscaled ECE equals 1 - mean_confidence. A model that
+    never errs cannot demonstrate that it knows when it is wrong.
 
     The five-gene thesis panel scores 0.786 balanced accuracy and does make
     errors, so it is the informative case. Its stored probabilities come
@@ -179,7 +180,7 @@ def calibration_of_saved_procedures(root, models=(THESIS_MODEL_ID,)):
         subset = stored[stored.model_id == model]
         if subset.empty:
             continue
-        pcols = [c for c in subset.columns if c.startswith("p_")]
+        pcols = ["p_" + c for c in CONDITIONS]
         probs = subset[pcols].to_numpy()
         labels = np.array([CONDITIONS.index(v) for v in subset["true_label"]])
         summary = summarise(probs, labels, model)
@@ -187,7 +188,7 @@ def calibration_of_saved_procedures(root, models=(THESIS_MODEL_ID,)):
         # does the model look less certain on the samples it gets wrong?
         wrong = probs.argmax(axis=1) != labels
         right = ~wrong
-        summary["mean_confidence_on_correct"] = float(probs.max(axis=1)[right].mean())
+        summary["mean_confidence_on_correct"] = float(probs.max(axis=1)[right].mean()) if right.any() else None
         summary["mean_confidence_on_errors"] = (
             float(probs.max(axis=1)[wrong].mean()) if wrong.any() else None
         )
@@ -218,8 +219,8 @@ def run(run_id=RUN_ID):
     import torch
     from torch import nn
 
-    from .cli import verify
-    from .data import PROCESSED, ROOT
+    from .data import PROCESSED
+    from .verify import ROOT, verify
 
     root = ROOT / "artifacts" / run_id
     manifest = verify(root)
@@ -229,11 +230,11 @@ def run(run_id=RUN_ID):
     samples = pd.read_csv(PROCESSED / "samples.csv").set_index("sample_id")
     genes = pd.read_pickle(PROCESSED / "genes.pkl")
     splits = json.loads((root / "splits.json").read_text())
-    names = list(genes.columns)
 
     rows = []
-    panels = []
     per_fold = []
+    plain_probs_all = []
+    scaled_probs_all = []
 
     for fold in splits:
         train_ids, held_ids = fold["train_ids"], fold["held_ids"]
@@ -291,7 +292,10 @@ def run(run_id=RUN_ID):
         plain = softmax_temperature(held_logits, 1.0)
 
         temperature, nll, identifiable, fold_errors = fit_temperature(held_logits, held_y)
-        scaled = softmax_temperature(held_logits, temperature)
+        applied_temperature = temperature if identifiable else 1.0
+        scaled = softmax_temperature(held_logits, applied_temperature)
+        plain_probs_all.append(plain)
+        scaled_probs_all.append(scaled)
 
         mean_passes, std_passes = mc_dropout_predict(network, held_x, passes=30,
                                                      seed=42 + fold["fold"])
@@ -302,6 +306,7 @@ def run(run_id=RUN_ID):
             "held_donors": sorted(held_donors),
             "final_training_loss": final_loss,
             "fitted_temperature": temperature,
+            "applied_temperature": applied_temperature,
             "temperature_identifiable": identifiable,
             "held_out_errors": fold_errors,
             "nll_at_temperature_1": float(-np.log(
@@ -321,20 +326,18 @@ def run(run_id=RUN_ID):
                 "true_label": samples.loc[accession, "stimulus"],
                 "predicted_label": CONDITIONS[int(np.argmax(scaled[index]))],
                 "selected_gene_count": 10,
-                "temperature": temperature,
+                "temperature": applied_temperature,
                 "mc_passes": 30,
             }
             for j, label in enumerate(CONDITIONS):
                 row["p_" + label] = float(scaled[index, j])
                 row["mc_std_" + label] = float(std_passes[index, j])
             rows.append(row)
-        for gene in [names[i] for i in selector.get_support(indices=True)]:
-            panels.append({"model_id": MODEL_ID, "fold": fold["fold"], "gene": gene})
 
     predictions = pd.DataFrame(rows)
     labels = np.array([CONDITIONS.index(v) for v in predictions["true_label"]])
-    pcols = ["p_" + c for c in CONDITIONS]
-    probs = predictions[pcols].to_numpy()
+    plain_probs = np.vstack(plain_probs_all)
+    scaled_probs = np.vstack(scaled_probs_all)
 
     # The five-gene panel's errors are not spread evenly across donors: they
     # fall in three of seven, and one donor contributes three of the six. That
@@ -366,14 +369,15 @@ def run(run_id=RUN_ID):
             "optimistic and is not a general property of the model."
         ),
         "headline": (
-            "The network classifies all 28 held-out profiles correctly, so its "
-            "temperature is unidentifiable (the NLL has no interior minimum when "
-            "there are no errors) and its expected calibration error is zero by "
-            "construction. Both figures are true and neither is informative. The "
-            "calibration measurements that carry information are on the five-gene "
-            "thesis panel, which does make errors."
+            "The network classifies all 28 held-out profiles correctly, so "
+            "temperature scaling has no interior optimum when there are zero "
+            "errors, is left unapplied, and unscaled ECE equals 1 - mean_confidence. "
+            "A model with zero errors cannot demonstrate calibration on mistakes; "
+            "the calibration measurements that carry information are on the "
+            "five-gene thesis panel, which does make errors."
         ),
-        "network_after_scaling": summarise(probs, labels, "after temperature scaling"),
+        "network_before_scaling": summarise(plain_probs, labels, "before temperature scaling"),
+        "network_after_scaling": summarise(scaled_probs, labels, "after temperature scaling"),
         "calibration_where_errors_exist": calibration_of_saved_procedures(root),
         "donor_effect_on_errors": donor_effect,
         "per_fold": per_fold,
@@ -381,7 +385,8 @@ def run(run_id=RUN_ID):
 
     out = root / "uncertainty_report.json"
     out.write_text(json.dumps(report, indent=2) + "\n")
-    pd.DataFrame(panels).to_csv(root / "uncertainty_selected_genes.csv", index=False)
+    manifest["files"]["uncertainty_report.json"] = digest(out)
+    (root / "run_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
     # Computed, not hardcoded: the margin gap is the number the whole
     # uncertainty argument rests on, so it has to come from the data.
@@ -402,6 +407,7 @@ def run(run_id=RUN_ID):
         "n": len(predictions),
         "accuracy": report["network_after_scaling"]["accuracy"],
         "mean_confidence": report["network_after_scaling"]["mean_confidence"],
+        "ece_before_scaling": report["network_before_scaling"]["expected_calibration_error"],
         "ece": report["network_after_scaling"]["expected_calibration_error"],
         "temperature_identifiable": any(
             f["temperature_identifiable"] for f in per_fold),

@@ -77,7 +77,7 @@ def build(procedure, params):
     else:
         steps.append(("scale", StandardScaler()))
         if procedure == "broad_lr":
-            model = LogisticRegression(C=params["C"], penalty="elasticnet", l1_ratio=params["l1_ratio"],
+            model = LogisticRegression(C=params["C"], l1_ratio=params["l1_ratio"],
                                        solver="saga", max_iter=1200, tol=.003, random_state=42)
         else:
             model = LogisticRegression(C=params["C"], solver="lbfgs", max_iter=1000)
@@ -259,6 +259,14 @@ def run(seed=42, quick=False):
                 "versions": {"numpy": np.__version__, "pandas": pd.__version__}}
     import sklearn
     manifest["versions"]["sklearn"] = sklearn.__version__
-    manifest["files"] = {file.name: digest(file) for file in output.iterdir() if file.is_file()}
+    written = (
+        "explanations.json",
+        "metrics.json",
+        "predictions.csv.gz",
+        "selected_genes.csv",
+        "splits.json",
+        "task_definition.json",
+    )
+    manifest["files"] = {name: digest(output / name) for name in written}
     (output / "run_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return output, metrics
